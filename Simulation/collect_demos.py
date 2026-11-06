@@ -1,74 +1,96 @@
 """
-Collect color-sorting demonstrations with the scripted expert and save them
-to HDF5 (one group per episode, same idea as the real-robot teleop logs).
+Collect image demonstrations with the scripted expert and save them to HDF5.
 
-    python collect_demos.py --episodes 1000 --out data/demos.hdf5
+Per episode the file holds camera images, proprioception and expert action labels,
+and NO object state (so nothing downstream can train on it). Roughly half of the
+episodes get action noise and/or injected drops, so the data contains the expert
+recovering and re-grasping.
+
+    python collect_demos.py --episodes 400 --workers 8 --out data/demos.hdf5
 """
 
 import argparse
 import os
 
+os.environ.setdefault("MUJOCO_GL", "egl")
+
+import multiprocessing as mp
+
 import h5py
 import numpy as np
 
 import color_sort_env as cse
-from color_sort_env import ColorSortEnv
-from scripted_expert import ScriptedExpert
+from rollout import STRIDE
+
+_env = _expert = None
+
+
+def init_worker():
+    global _env, _expert
+    from color_sort_env import ColorSortEnv
+    from scripted_expert import ScriptedExpert
+    _env, _expert = ColorSortEnv(), ScriptedExpert()
+
+
+def work(job):
+    from rollout import run_episode
+    seed, noise, drop = job
+    ep = run_episode(_env, _expert, seed, act_noise=noise, drop_prob=drop)
+    ep["noise"], ep["drop_prob"] = noise, drop
+    return ep
+
+
+def write_episode(g, ep):
+    for k, v in ep["images"].items():
+        g.create_dataset(k, data=v, compression="lzf")
+    g.create_dataset("proprio", data=ep["proprio"])
+    g.create_dataset("actions", data=ep["labels"])
+    for k in ("seed", "length", "success", "n_correct", "regrasps", "forced_drops", "noise", "drop_prob"):
+        g.attrs[k] = ep[k]
+
+
+def write_header(f):
+    f.attrs["stride"] = STRIDE
+    f.attrs["control_hz"] = cse.CONTROL_HZ
+    f.attrs["max_step_m"] = cse.MAX_STEP
+    f.attrs["img_sizes"] = str(cse.IMG_SIZES)
+    f.attrs["proprio_layout"] = "ee_pos(3) ee_cmd(3) grip_level(1) hand_closure(1)"
+    f.attrs["act_layout"] = "dx dy dz (scaled by max_step_m), grip (>0 close); labels at every step, images every `stride` steps"
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--episodes", type=int, default=1000)
+    parser.add_argument("--episodes", type=int, default=400)
     parser.add_argument("--out", default="data/demos.hdf5")
-    parser.add_argument("--seed", type=int, default=0,
-                        help="episode i uses seed (seed + i); keep eval seeds separate")
+    parser.add_argument("--seed", type=int, default=0, help="episode i uses seed (seed + i); eval seeds start at 100000")
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--keep-failures", action="store_true", help="also keep episodes the expert did not finish")
     args = parser.parse_args()
 
+    rng = np.random.default_rng(args.seed)
+    jobs = []
+    for i in range(args.episodes):
+        kind = rng.integers(4)      # clean / noisy / drops / noisy + drops
+        jobs.append((args.seed + i, 0.15 if kind in (1, 3) else 0.0, 0.5 if kind in (2, 3) else 0.0))
+
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    env, expert = ColorSortEnv(), ScriptedExpert()
-    kept = 0
-
-    with h5py.File(args.out, "w") as f:
-        f.attrs["control_hz"] = cse.CONTROL_HZ
-        f.attrs["max_step_m"] = cse.MAX_STEP
-        f.attrs["obs_dim"] = cse.OBS_DIM
-        f.attrs["act_dim"] = cse.ACT_DIM
-        f.attrs["obs_layout"] = ("ee_pos(3) hand_closure(1) | per object x3: pos(3) pos-ee(3) color_onehot(3: "
-                               "red green blue) shape_onehot(3: box cylinder sphere) in_bin(1) | "
-                               "bin_pos red(3) green(3) blue(3)")
-        f.attrs["act_layout"] = "dx dy dz (scaled by max_step_m), grip (>0 close)"
-        f.attrs["joint_layout"] = "panda joint1-7, then LEAP " + " ".join(j.split("/")[1] for j in cse.HAND_JOINTS)
-        f.attrs["robot"] = "Franka Emika Panda + LEAP Hand (MuJoCo Menagerie)"
+    kept = steps = regrasps = 0
+    with h5py.File(args.out, "w") as f, mp.get_context("spawn").Pool(args.workers, init_worker) as pool:
+        write_header(f)
         demos = f.create_group("demos")
-
-        for i in range(args.episodes):
-            obs = env.reset(seed=args.seed + i)
-            expert.reset()
-            obs_buf, act_buf, joint_buf = [], [], []
-            done = False
-            while not done:
-                action = expert.act(env)
-                obs_buf.append(obs)
-                act_buf.append(action)
-                joint_buf.append(env.joint_pos)
-                obs, _, done, info = env.step(action)
-
-            if not info["success"]:
-                print(f"episode {i}: expert failed, skipping")
+        for n, ep in enumerate(pool.imap_unordered(work, jobs)):
+            if not (ep["success"] or args.keep_failures):
+                print(f"[{n + 1}/{len(jobs)}] seed {ep['seed']}: expert failed ({ep['n_correct']}/3), skipped")
                 continue
-            g = demos.create_group(f"demo_{kept:04d}")
-            g.create_dataset("obs", data=np.array(obs_buf, dtype=np.float32))
-            g.create_dataset("actions", data=np.array(act_buf, dtype=np.float32))
-            g.create_dataset("joint_pos", data=np.array(joint_buf, dtype=np.float32))
-            g.attrs["object_shapes"] = env.obj_shapes
-            g.attrs["object_colors"] = env.obj_colors
-            g.attrs["seed"] = args.seed + i
-            g.attrs["length"] = len(act_buf)
+            write_episode(demos.create_group(f"demo_{kept:04d}"), ep)
             kept += 1
-
+            steps += ep["length"]
+            regrasps += ep["regrasps"]
+            if kept % 20 == 0:
+                print(f"[{n + 1}/{len(jobs)}] kept {kept}, {steps} steps, {regrasps} re-grasps so far", flush=True)
         f.attrs["num_demos"] = kept
 
-    print(f"saved {kept}/{args.episodes} successful demos -> {args.out}")
+    print(f"saved {kept}/{len(jobs)} successful demos ({steps} steps, {regrasps} re-grasps) -> {args.out}")
 
 
 if __name__ == "__main__":

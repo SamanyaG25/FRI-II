@@ -25,10 +25,14 @@ Action (4,), each in [-1, 1]:
     [dx, dy, dz]  -> grasp-point target delta, scaled by MAX_STEP meters
     grip          -> > 0 close hand, <= 0 open hand
 
-Observation (OBS_DIM = 52):
-    ee_pos(3), hand_closure(1),
-    per object slot (x3): pos(3), pos - ee(3), color one-hot(3), shape one-hot(3), in_bin(1)
-    bin positions ordered by color: red(3), green(3), blue(3)
+Observations
+    * images (what the learned policy sees): render_images() -> dict of uint8 RGB
+      images from three cameras (top, front, wrist), see IMG_SIZES.
+    * proprioception (also given to the policy): proprio() -> robot's own state only
+      (grasp point, commanded grasp point, grip level, measured hand closure).
+    * `_obs()` / OBS_DIM: a PRIVILEGED simulator-state vector (object poses, colors,
+      bin positions...). Only the scripted expert's labelling logic and debugging may
+      use it; it must never be an input of the learned policy or be stored in datasets.
 """
 
 import os
@@ -93,14 +97,20 @@ GAP_OPEN = 0.14           # ~3 cm clearance each side of a 4.4 cm object
 GAP_CLOSED = 0.06         # past contact (~0.08 for these objects): the servos keep squeezing
 GRIP_RATE = 0.1           # hand closure change per control step (open -> closed in 10 steps)
 
+WRIST_CAM_OFFSET = (0.0, -0.12, 0.06)    # wrist camera position relative to the grasp point (palm frame)
+
 # palm-down, fingers pointing away from the robot (+x): palm frame == world frame
 PALM_TARGET_R = np.eye(3)
 IK_ITERS = 6
 IK_DAMPING = 1e-3
 IK_NULLSPACE_GAIN = 0.05
 
-OBS_DIM = 4 + 13 * N_OBJECTS + 9
+OBS_DIM = 4 + 13 * N_OBJECTS + 9      # privileged state vector, NOT for the policy
 ACT_DIM = 4
+PROPRIO_DIM = 8
+
+# camera images given to the policy: name -> (height, width)
+IMG_SIZES = {"top": (96, 96), "front": (64, 96), "wrist": (64, 64)}
 
 
 def _bin_xml(color):
@@ -149,7 +159,9 @@ SCENE_XML = f"""
   <worldbody>
     <light pos="0 0 1.5" dir="0 0 -1" diffuse=".8 .8 .8"/>
     <light pos="-0.6 0.8 1.2" dir="0.4 -0.6 -0.7" diffuse=".3 .3 .3"/>
-    <camera name="front" pos="0.75 0 0.55" xyaxes="0 1 0 -0.55 0 0.83"/>
+    <camera name="front" pos="0.75 0 0.55" xyaxes="0 1 0 -0.55 0 0.83" fovy="32"/>
+    <!-- overhead: image up = -x (towards the robot), image right = +y -->
+    <camera name="top" pos="0 0 0.85" xyaxes="0 1 0 -1 0 0" fovy="40"/>
 
     <!-- table top is the plane z = 0 -->
     <geom name="table" type="plane" size="0.8 0.45 0.01" material="table"/>
@@ -227,6 +239,13 @@ def build_model():
     palm.pos = [0.05, -0.035, 0.042]
     palm.quat = [0, 1, 0, 0]
     palm.add_site(name="grasp", pos=list(PINCH_POINT), size=[0.006, 0, 0], rgba=[1, 1, 0, 0.0])
+    # wrist camera rigidly attached to the hand: looks at the grasp point from the
+    # side, so the object between the fingers (and its color) stays visible
+    cam_pos = np.array(PINCH_POINT) + np.array(WRIST_CAM_OFFSET)
+    fwd = -np.array(WRIST_CAM_OFFSET) / np.linalg.norm(WRIST_CAM_OFFSET)
+    up = np.array([0.0, 0.0, 1.0]) - fwd[2] * fwd
+    up /= np.linalg.norm(up)
+    palm.add_camera(name="wrist", pos=list(cam_pos), xyaxes=list(np.cross(fwd, up)) + list(up), fovy=70)
 
     scene.worldbody.add_frame(pos=list(BASE_POS)).attach_body(panda.find_body("link0"), "panda/", "")
     flange = scene.find_body("panda/attachment")
@@ -279,6 +298,7 @@ class ColorSortEnv:
         self.arm_cmd = ARM_HOME.copy()
         self.grip_level = 0.0
         self.steps = 0
+        self._renderers = {}
 
     # ------------------------------------------------------------------ API
     def reset(self, seed=None):
@@ -355,6 +375,22 @@ class ColorSortEnv:
                (c.geom2 == g and c.geom1 in self._hand_geoms):
                 return True
         return False
+
+    # ------------------------------------------------------------ policy inputs
+    def render_images(self):
+        """RGB uint8 images from every camera in IMG_SIZES (what the policy sees)."""
+        out = {}
+        for name, (h, w) in IMG_SIZES.items():
+            if name not in self._renderers:
+                self._renderers[name] = mujoco.Renderer(self.model, h, w)
+            r = self._renderers[name]
+            r.update_scene(self.data, camera="leap/wrist" if name == "wrist" else name)
+            out[name] = r.render().copy()
+        return out
+
+    def proprio(self):
+        """Robot's own state only: grasp point, commanded grasp point, grip level, measured closure."""
+        return np.concatenate([self.ee_pos, self.ee_cmd, [self.grip_level, self.hand_closure]]).astype(np.float32)
 
     # ------------------------------------------------------------ helpers
     @property

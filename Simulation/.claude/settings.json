@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Read", "Edit", "Write",
+      "Bash(.venv/bin/python:*)", "Bash(export MUJOCO_GL=egl:*)", "Bash(MUJOCO_GL=egl .venv/bin/python:*)",
+      "Bash(./dagger_loop.sh:*)", "Bash(nohup:*)", "Bash(bash:*)", "Bash(python3:*)",
+      "Bash(tail:*)", "Bash(head:*)", "Bash(grep:*)", "Bash(cat:*)", "Bash(ls:*)", "Bash(wc:*)",
+      "Bash(du:*)", "Bash(df:*)", "Bash(free:*)", "Bash(date:*)", "Bash(pgrep:*)", "Bash(nvidia-smi:*)",
+      "Bash(cp:*)", "Bash(mkdir:*)", "Bash(sed:*)", "Bash(until:*)", "Bash(cd:*)", "Bash(chmod:*)",
+      "Bash(rm -rf videos:*)", "Bash(rm -r videos:*)",
+      "Bash(pkill -f dagger_loop.sh)", "Bash(pkill -f train_bc.py)", "Bash(pkill -f dagger.py)", "Bash(pkill -f evaluate.py)"
+    ],
+    "deny": [
+      "Bash(rm -rf data:*)", "Bash(rm -rf checkpoints:*)", "Bash(rm -r data:*)", "Bash(rm -r checkpoints:*)",
+      "Bash(sudo:*)", "Bash(git push:*)", "Bash(git commit:*)", "Bash(pip install:*)", "Bash(kill -9:*)"
+    ]
+  }
+}
