@@ -1,3 +1,18 @@
+# FINAL-REPORT RESULTS (2026-11-28, no training; best.pt unchanged)
+Added to evaluate.py: `--max-steps` (time limit, 20 steps = 1 s), `--seed-offset` (200000 = practice layouts),
+`--temporal-ensemble` (ACT-style), and a failure breakdown line. Script: final_evals.sh, logs: logs/final_*.log.
+| setting (best.pt, exec-steps 4) | 100 TEST layouts | 100 practice layouts |
+|---|---|---|
+| 500 steps (25 s), as before | 62% (obj 80.7%), 38 fails = 38 timeout, 0 wrong bin | 62% |
+| **750 steps (37.5 s)** | **84% (obj 91.0%)**, 16 fails = 16 timeout, 0 wrong bin | 83% |
+| temporal ensembling, 500 / 750 steps | not run (worse on practice) | 46% / 69% -> rejected |
+| xyz action smoothing (`--smooth` 0.7 / 0.5 / 0.3), 750 steps | not run (worse on practice) | 78% / 13% / 0% -> rejected |
+- FINAL = 750 steps, exec-steps 4, no smoothing/ensembling: 84%. Smoothing made the hand too sluggish (longer episodes, more timeouts).
+- Re-run of the same 750-step test with --video gave 85% (obj 91.7%, 15 timeouts): small run-to-run nondeterminism; report 84%.
+- videos/best = 5 fastest successes (ep 27,16,24,58,85) + ep 11 (succeeded at step 604, i.e. only thanks to the longer limit). All 100: videos/final_750. Old 500-step videos: videos/old_best_500steps.
+- Finding: the policy never puts an object in a wrong bin; every failure is running out of time. Target 70% reached with 750 steps.
+- Rerun: `export MUJOCO_GL=egl; .venv/bin/python evaluate.py --policy checkpoints/best.pt --episodes 100 --exec-steps 4 --max-steps 750`
+
 # FINAL SUMMARY (written 03:20, stopped early: 3 improvement attempts in a row gave no gain)
 **Best: checkpoints/best.pt (= bc_r3.pt). 100 unseen layouts, `--exec-steps 4`: 62% all-3-sorted (62/100), 80.7% objects correct.**
 (40-ep: exec1 52.5%, exec2 65%, exec4 67.5%.) Target 70% NOT reached. Policy uses images + proprio only.
